@@ -12,6 +12,8 @@ const WATCH: u16 = 2;
 const LISTEN: u16 = 3;
 const SAVE: u16 = 4;
 const SERVER_AGAIN: u16 = 5;
+const DIRECT: u16 = 6;
+const BROWSER: u16 = 7;
 
 const SEARCH: u16 = 1;
 const SERVER: u16 = 2;
@@ -19,7 +21,7 @@ const SERVER: u16 = 2;
 /// Side of the small pictures in the list, in pixels.
 const SMALL: u32 = 160;
 
-struct Found(Result<Vec<Video>, String>);
+struct Found(u64, Result<Vec<Video>, String>);
 struct Page(String, Result<Details, String>);
 struct Thumb(String, Option<Surface>);
 
@@ -28,6 +30,7 @@ pub struct Flick {
     query: String,
     found: Option<Result<Vec<Video>, String>>,
     searching: bool,
+    search_id: u64,
     /// The video shown, and its page once the server sent it.
     open: Option<usize>,
     page: Option<Result<Details, String>>,
@@ -161,21 +164,24 @@ impl Flick {
     fn server_page(&self, body: &mut Vec<Item>) {
         body.push(Item::text(
             "Flick finds videos on YouTube through an Invidious or Piped server, without an account. \
-             Type the address of one you trust.",
+             Enter an API address you trust, or use Direct YouTube with yt-dlp. Direct mode sends your requests to YouTube.",
         ));
         body.push(Item::Field {
             id: SERVER,
             hint: "https://…".into(),
-            text: self.server.clone(),
+            text: if self.server == tube::DIRECT {
+                String::new()
+            } else {
+                self.server.clone()
+            },
             secret: false,
             lines: 1,
             digits: false,
         });
-        body.push(Item::Buttons(vec![(
-            "Save".into(),
-            Look::Filled,
-            (SAVE, 0),
-        )]));
+        body.push(Item::Buttons(vec![
+            ("Use server".into(), Look::Tonal, (SAVE, 0)),
+            ("Direct YouTube".into(), Look::Filled, (DIRECT, 0)),
+        ]));
     }
 
     fn video_page(&self, v: &Video) -> View {
@@ -234,6 +240,13 @@ impl Flick {
                 }
             }
         }
+        if tube::youtube_url(&v.id).is_some() {
+            body.push(Item::Buttons(vec![(
+                "Open in browser".into(),
+                Look::Quiet,
+                (BROWSER, 0),
+            )]));
+        }
         View {
             back: true,
             body,
@@ -247,8 +260,10 @@ impl Flick {
             return;
         }
         self.searching = true;
+        self.search_id = self.search_id.wrapping_add(1);
+        let request = self.search_id;
         cx.focus(None);
-        cx.work(move || Found(tube::search(&q)));
+        cx.work(move || Found(request, tube::search(&q)));
     }
 
     /// The next small picture that is wanted and not there yet, one at a time.
@@ -320,7 +335,11 @@ impl App for Flick {
             })),
         }
         body.push(Item::Buttons(vec![(
-            format!("Server: {}", self.server.trim_start_matches("https://")),
+            if self.server == tube::DIRECT {
+                "Source: Direct YouTube".into()
+            } else {
+                format!("Server: {}", self.server.trim_start_matches("https://"))
+            },
             Look::Quiet,
             (SERVER_AGAIN, 0),
         )]));
@@ -350,14 +369,31 @@ impl App for Flick {
                     cx.out.push(Out::Run(watch(player, url, &d.title)));
                 }
             }
-            SAVE => {
-                let s = self.server.trim().trim_end_matches('/').to_string();
-                if !(s.starts_with("https://") || s.starts_with("http://")) {
+            BROWSER => {
+                if let Some(url) = self
+                    .open
+                    .and_then(|i| self.list().get(i))
+                    .and_then(|video| tube::youtube_url(&video.id))
+                {
+                    cx.out.push(Out::Run(vec!["xdg-open".into(), url]));
+                }
+            }
+            SAVE | DIRECT => {
+                let s = if kind == DIRECT {
+                    tube::DIRECT.into()
+                } else {
+                    self.server.trim().trim_end_matches('/').to_owned()
+                };
+                if !(s == tube::DIRECT || web_url(&s)) {
                     return;
                 }
                 (self.server, self.changing) = (s.clone(), false);
                 tube::set_server(&s);
                 cx.set("server", s);
+                self.search_id = self.search_id.wrapping_add(1);
+                (self.found, self.searching) = (None, false);
+                self.thumbs.clear();
+                self.search(cx);
                 cx.focus(None);
             }
             SERVER_AGAIN => self.changing = true,
@@ -408,7 +444,10 @@ impl App for Flick {
     }
 
     fn done(&mut self, r: Done, cx: &mut Cx) {
-        if let Some(Found(f)) = r.downcast_ref() {
+        if let Some(Found(id, f)) = r.downcast_ref() {
+            if *id != self.search_id {
+                return;
+            }
             self.searching = false;
             self.found = Some(f.clone());
             self.thumbs.clear();
