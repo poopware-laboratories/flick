@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Flick
+Comment=Watch YouTube through an Invidious or Piped server
+Exec=flick
+Icon=flick
+Terminal=false
+Categories=AudioVideo;Video;Player;
